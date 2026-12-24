@@ -1,0 +1,103 @@
+# Suivi des cartes en local : base, connexion, service-cartes, passerelle et front.
+#
+#   docker compose up -d --build     puis http://localhost:5173
+#
+# Pile autonome, avec sa propre base : elle ne touche pas à celle de la plateforme.
+# Les autres services (pharmacie, postes, centres, cœur) n'en font pas partie : la passerelle
+# les annonce « INJOIGNABLE » sur /api/health, c'est normal ici.
+#
+# Les secrets ci-dessous sont des valeurs de développement. En production, les fournir par .env.
+name: suivi-cartes
+
+x-service: &service
+  restart: unless-stopped
+  environment: &environnement
+    APP_JWT_SECRET: ${APP_JWT_SECRET:-developpement-local-sencsu-secret-partage-32c}
+    SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/pharmacie_csu?stringtype=unspecified
+    SPRING_DATASOURCE_USERNAME: postgres
+    SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    TZ: Africa/Dakar
+
+x-sante: &sante
+  interval: 5s
+  timeout: 4s
+  retries: 12
+  start_period: 90s
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pharmacie_csu
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      # 5433 sur le PC : 5432 est souvent déjà pris par un autre PostgreSQL.
+      - "127.0.0.1:${PORT_BASE:-5433}:5432"
+    volumes:
+      - base:/var/lib/postgresql/data
+    healthcheck:
+      <<: *sante
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d pharmacie_csu"]
+
+  # Seul à créer le schéma, tables « cartes_* » comprises : les autres l'attendent.
+  identite:
+    <<: *service
+    build:
+      context: .
+      args: { MODULE: service-identite, PORT: "8081" }
+    environment:
+      <<: *environnement
+      JPA_DDL_AUTO: update
+      ADMIN_MOT_DE_PASSE_INITIAL: ${ADMIN_MOT_DE_PASSE_INITIAL:-password123}
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      <<: *sante
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/api/health"]
+
+  cartes:
+    <<: *service
+    build:
+      context: .
+      args: { MODULE: service-cartes, PORT: "8086" }
+    environment:
+      <<: *environnement
+      JPA_DDL_AUTO: none
+      APP_CARTES_DOSSIER_FICHIERS: /donnees/cartes
+    volumes:
+      - photos:/donnees
+    depends_on:
+      identite: { condition: service_healthy }
+    healthcheck:
+      <<: *sante
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8086/api/health"]
+
+  api-gateway:
+    restart: unless-stopped
+    build:
+      context: .
+      args: { MODULE: api-gateway, PORT: "8080" }
+    environment:
+      SERVICES_IDENTITE_URL: http://identite:8081
+      SERVICES_CARTES_URL: http://cartes:8086
+    ports:
+      - "127.0.0.1:${PORT_PASSERELLE:-8080}:8080"
+    depends_on:
+      cartes: { condition: service_healthy }
+    healthcheck:
+      <<: *sante
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+
+  front:
+    restart: unless-stopped
+    # Projet React, rangé à côté du dossier du backend.
+    build: ${DOSSIER_FRONT:-../front-cartes}
+    ports:
+      - "${PORT_FRONT:-5173}:80"
+    depends_on:
+      api-gateway: { condition: service_healthy }
+
+volumes:
+  base:
+  photos:
